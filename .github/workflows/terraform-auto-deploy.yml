@@ -1,3 +1,4 @@
+
 name: Terraform Infrastructure Deployment
 
 on:
@@ -11,6 +12,7 @@ on:
           - "no"
           - "yes"
         default: "no"
+
       environment:
         description: "Target Terraform environment"
         required: true
@@ -42,6 +44,18 @@ jobs:
       - name: Checkout Repository
         uses: actions/checkout@v4
 
+      - name: Validate AWS Role Configuration
+        env:
+          AWS_ROLE_ARN: ${{ secrets.AWS_ROLE_ARN }}
+        run: |
+          if [ -z "$AWS_ROLE_ARN" ]; then
+            echo "::error::AWS_ROLE_ARN secret is missing or empty."
+            echo "Configure AWS_ROLE_ARN in GitHub repository Actions secrets."
+            exit 1
+          fi
+
+          echo "AWS role ARN is configured."
+
       - name: Configure AWS Credentials using OIDC
         uses: aws-actions/configure-aws-credentials@v4
         with:
@@ -67,12 +81,14 @@ jobs:
         run: terraform plan -input=false -out=tfplan
 
       - name: Apply Infrastructure - YES
-        if: ${{ github.event.inputs.deploy_infrastructure == 'yes' }}
+        if: ${{ inputs.deploy_infrastructure == 'yes' }}
         run: terraform apply -input=false -auto-approve tfplan
 
       - name: Skip Infrastructure Apply - NO
-        if: ${{ github.event.inputs.deploy_infrastructure == 'no' }}
-        run: echo "Terraform plan completed. Apply was skipped; no infrastructure changes were applied."
+        if: ${{ inputs.deploy_infrastructure == 'no' }}
+        run: |
+          echo "Terraform plan completed."
+          echo "Apply was skipped; no infrastructure changes were applied."
 
       - name: Cleanup Terraform Plan
         if: always()
