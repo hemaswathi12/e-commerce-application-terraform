@@ -1,0 +1,67 @@
+name: Terraform Infrastructure Deployment
+
+on:
+  workflow_dispatch:
+    inputs:
+      deploy_infrastructure:
+        description: "Do you want to apply infrastructure changes?"
+        required: true
+        type: choice
+        options:
+          - "no"
+          - "yes"
+        default: "no"
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  terraform:
+    name: Terraform Plan and Deploy
+    runs-on: ubuntu-latest
+
+    defaults:
+      run:
+        shell: bash
+        working-directory: environments/dev
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Configure AWS Credentials using OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: us-west-1
+
+      - name: Verify AWS Identity
+        run: aws sts get-caller-identity
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+
+      - name: Terraform Format Check
+        run: terraform fmt -check -recursive
+
+      - name: Terraform Init
+        run: terraform init -input=false
+
+      - name: Terraform Validate
+        run: terraform validate
+
+      - name: Terraform Plan
+        run: terraform plan -input=false -out=tfplan
+
+      - name: Apply Infrastructure - YES
+        if: ${{ github.event.inputs.deploy_infrastructure == 'yes' }}
+        run: terraform apply -input=false -auto-approve tfplan
+
+      - name: Skip Infrastructure Apply - NO
+        if: ${{ github.event.inputs.deploy_infrastructure == 'no' }}
+        run: echo "Terraform plan completed. Apply was skipped; no infrastructure changes were applied."
+
+      - name: Cleanup Terraform Plan
+        if: always()
+        run: rm -f tfplan
