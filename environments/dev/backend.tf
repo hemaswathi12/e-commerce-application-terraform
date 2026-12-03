@@ -17,7 +17,7 @@ terraform {
     }
   }
 
-  /*
+
   backend "s3" {
     bucket         = "hemaswathi-ecommerce-tfstate"
     key            = "environments/dev/terraform.tfstate"
@@ -25,7 +25,7 @@ terraform {
     dynamodb_table = "hemaswathi-ecommerce-tflocks"
     encrypt        = true
   }
-  */
+  
 }
 
 # Default provider: retains the common tags for existing infrastructure

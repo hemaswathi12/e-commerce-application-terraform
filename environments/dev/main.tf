@@ -277,9 +277,8 @@ module "amplify" {
   branch_name          = "develop"
   api_base_url         = "https://${var.api_subdomain}"
   domain_name          = var.domain_name
-  enable_custom_domain = false
-
-  github_access_token = var.github_access_token
+  enable_custom_domain = true
+  github_access_token  = var.github_access_token
 
   tags = local.common_tags
 }

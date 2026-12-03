@@ -1,64 +1,221 @@
-name: Microservices CI/CD Pipeline
+name: Microservices ECS Deployment
 
 on:
-  push:
-    branches:
-      - main
-      - develop
+  workflow_dispatch:
+    inputs:
+      service:
+        description: "Select microservice to deploy to ECS"
+        required: true
+        type: choice
+        default: all
+        options:
+          - all
+          - auth-service
+          - cart-service
+          - wishlist-service
+      image_tag:
+        description: "Specific ECR image tag to deploy (leave blank to auto-detect latest pushed image)"
+        required: false
+        default: ""
+        type: string
+      environment:
+        description: "Target ECS environment"
+        required: true
+        type: choice
+        default: dev
+        options:
+          - dev
+          - prod
+
+  repository_dispatch:
+    types:
+      - ecr-image-pushed
 
 permissions:
-  id-token: write # Required for AWS OIDC authentication
+  id-token: write
   contents: read
 
 env:
   AWS_REGION: us-west-1
-  ROLE_TO_ASSUME: ${{ secrets.AWS_GITHUB_ROLE_ARN }}
-  CLUSTER_NAME: ecommerce-dev-cluster
+  DEFAULT_ROLE_ARN: arn:aws:iam::811046140019:role/github-actions-ecr-push
 
 jobs:
-  build-and-deploy:
+  deploy-to-ecs:
+    name: Deploy ${{ matrix.service }} to ECS
     runs-on: ubuntu-latest
+
     strategy:
+      fail-fast: false
       matrix:
         service:
-          - name: auth-service
-            port: 5001
-            path: ./services/auth-service
-          - name: cart-service
-            port: 5002
-            path: ./services/cart-service
-          - name: wishlist-service
-            port: 5003
-            path: ./services/wishlist-service
+          - auth-service
+          - cart-service
+          - wishlist-service
 
     steps:
-      - name: Checkout Code
-        uses: actions/checkout@v4
+      - name: Check if Service Should Deploy
+        id: check_selection
+        shell: bash
+        env:
+          INPUT_SERVICE: ${{ inputs.service || github.event.client_payload.service || 'all' }}
+          SERVICE_NAME: ${{ matrix.service }}
+        run: |
+          if [ "$INPUT_SERVICE" = "all" ] || [ "$INPUT_SERVICE" = "$SERVICE_NAME" ]; then
+            echo "should_run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "should_run=false" >> "$GITHUB_OUTPUT"
+          fi
 
-      - name: Configure AWS Credentials (OIDC - Zero static keys)
+      - name: Configure AWS Credentials (OIDC)
+        if: steps.check_selection.outputs.should_run == 'true'
         uses: aws-actions/configure-aws-credentials@v4
         with:
-          role-to-assume: ${{ env.ROLE_TO_ASSUME }}
+          role-to-assume: ${{ secrets.AWS_GITHUB_ROLE_ARN || secrets.AWS_ROLE_ARN || env.DEFAULT_ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
 
-      - name: Log in to Amazon ECR
-        id: login-ecr
-        uses: aws-actions/amazon-ecr-login@v2
-
-      - name: Build, Tag, and Push Docker Image
+      - name: Find Updated Image in Amazon ECR
+        if: steps.check_selection.outputs.should_run == 'true'
+        id: find_image
+        shell: bash
         env:
-          REGISTRY: ${{ steps.login-ecr.outputs.registry }}
-          REPOSITORY: ${{ matrix.service.name }}
-          IMAGE_TAG: ${{ github.sha }}
+          REPO_NAME: ${{ matrix.service }}
+          INPUT_TAG: ${{ inputs.image_tag || github.event.client_payload.image_tag }}
         run: |
-          docker build -t $REGISTRY/$REPOSITORY:$IMAGE_TAG -t $REGISTRY/$REPOSITORY:latest ${{ matrix.service.path }}
-          docker push $REGISTRY/$REPOSITORY:$IMAGE_TAG
-          docker push $REGISTRY/$REPOSITORY:latest
-          echo "image=$REGISTRY/$REPOSITORY:$IMAGE_TAG" >> $GITHUB_OUTPUT
+          ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
+          REGISTRY="${ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com"
 
-      - name: Deploy to Amazon ECS
+          if [ -n "$INPUT_TAG" ]; then
+            echo "Verifying specified image tag '${INPUT_TAG}' in ECR repository '${REPO_NAME}'..."
+            aws ecr describe-images \
+              --repository-name "$REPO_NAME" \
+              --image-ids imageTag="$INPUT_TAG" >/dev/null
+            IMAGE_URI="${REGISTRY}/${REPO_NAME}:${INPUT_TAG}"
+            SELECTED_TAG="$INPUT_TAG"
+          else
+            echo "Auto-detecting most recently pushed image in ECR repository '${REPO_NAME}'..."
+            LATEST_IMAGE_JSON=$(aws ecr describe-images \
+              --repository-name "$REPO_NAME" \
+              --query 'sort_by(imageDetails,& imagePushedAt)[-1]' \
+              --output json)
+
+            if [ "$LATEST_IMAGE_JSON" = "null" ] || [ -z "$LATEST_IMAGE_JSON" ]; then
+              echo "::error::No images found in ECR repository '${REPO_NAME}'. Push an image from the application pipeline first."
+              exit 1
+            fi
+
+            # Prefer an immutable version/sha tag over 'latest' when multiple tags point to the same digest
+            SELECTED_TAG=$(echo "$LATEST_IMAGE_JSON" | jq -r '(.imageTags // []) | map(select(. != "latest")) | .[0] // empty')
+            if [ -z "$SELECTED_TAG" ]; then
+              SELECTED_TAG=$(echo "$LATEST_IMAGE_JSON" | jq -r '(.imageTags // [])[0] // empty')
+            fi
+
+            if [ -n "$SELECTED_TAG" ]; then
+              IMAGE_URI="${REGISTRY}/${REPO_NAME}:${SELECTED_TAG}"
+            else
+              IMAGE_DIGEST=$(echo "$LATEST_IMAGE_JSON" | jq -r '.imageDigest')
+              IMAGE_URI="${REGISTRY}/${REPO_NAME}@${IMAGE_DIGEST}"
+              SELECTED_TAG="$IMAGE_DIGEST"
+            fi
+          fi
+
+          echo "Resolved ECR Image URI: ${IMAGE_URI}"
+          echo "image_uri=${IMAGE_URI}" >> "$GITHUB_OUTPUT"
+          echo "image_tag=${SELECTED_TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Update ECS Task Definition and Deploy Service
+        if: steps.check_selection.outputs.should_run == 'true'
+        id: deploy_ecs
+        shell: bash
+        env:
+          TARGET_ENV: ${{ inputs.environment || github.event.client_payload.environment || 'dev' }}
+          SERVICE_NAME: ${{ matrix.service }}
+          IMAGE_URI: ${{ steps.find_image.outputs.image_uri }}
         run: |
+          CLUSTER_NAME="ecommerce-${TARGET_ENV}-cluster"
+          ECS_SERVICE="ecommerce-${TARGET_ENV}-${SERVICE_NAME}"
+          TASK_FAMILY="ecommerce-${TARGET_ENV}-${SERVICE_NAME}"
+
+          # Verify ECS service exists (created by Terraform)
+          SERVICE_JSON=$(aws ecs describe-services \
+            --cluster "$CLUSTER_NAME" \
+            --services "$ECS_SERVICE" \
+            --output json)
+
+          SERVICE_STATUS=$(echo "$SERVICE_JSON" | jq -r '.services[0].status // "MISSING"')
+          if [ "$SERVICE_STATUS" != "ACTIVE" ]; then
+            echo "::error::ECS service '${ECS_SERVICE}' in cluster '${CLUSTER_NAME}' is '${SERVICE_STATUS}'. Run Terraform apply first to provision the ECS service."
+            exit 1
+          fi
+
+          CURRENT_DESIRED=$(echo "$SERVICE_JSON" | jq -r '.services[0].desiredCount // 0')
+          if [ "$CURRENT_DESIRED" -eq 0 ]; then
+            DESIRED_COUNT=1
+          else
+            DESIRED_COUNT="$CURRENT_DESIRED"
+          fi
+
+          # Fetch current task definition and update container image
+          CURRENT_TD=$(aws ecs describe-task-definition \
+            --task-definition "$TASK_FAMILY" \
+            --query 'taskDefinition' \
+            --output json)
+
+          NEW_TD=$(echo "$CURRENT_TD" | jq \
+            --arg img "$IMAGE_URI" \
+            --arg svc "$SERVICE_NAME" \
+            '
+              .containerDefinitions |= map(
+                if .name == $svc then .image = $img else . end
+              )
+              | del(
+                  .taskDefinitionArn,
+                  .revision,
+                  .status,
+                  .requiresAttributes,
+                  .placementConstraints,
+                  .compatibilities,
+                  .registeredAt,
+                  .registeredBy
+                )
+            ')
+
+          NEW_TD_ARN=$(aws ecs register-task-definition \
+            --cli-input-json "$NEW_TD" \
+            --query 'taskDefinition.taskDefinitionArn' \
+            --output text)
+
+          echo "Registered new task definition: ${NEW_TD_ARN}"
+
           aws ecs update-service \
-            --cluster ${{ env.CLUSTER_NAME }} \
-            --service ecommerce-dev-${{ matrix.service.name }} \
-            --force-new-deployment
+            --cluster "$CLUSTER_NAME" \
+            --service "$ECS_SERVICE" \
+            --task-definition "$NEW_TD_ARN" \
+            --desired-count "$DESIRED_COUNT" \
+            --force-new-deployment >/dev/null
+
+          echo "Waiting for ECS service '${ECS_SERVICE}' to stabilize..."
+          aws ecs wait services-stable \
+            --cluster "$CLUSTER_NAME" \
+            --services "$ECS_SERVICE"
+
+          echo "task_def_arn=${NEW_TD_ARN}" >> "$GITHUB_OUTPUT"
+          echo "ecs_service=${ECS_SERVICE}" >> "$GITHUB_OUTPUT"
+          echo "cluster_name=${CLUSTER_NAME}" >> "$GITHUB_OUTPUT"
+
+      - name: Output Deployment Summary
+        if: steps.check_selection.outputs.should_run == 'true'
+        shell: bash
+        env:
+          SERVICE_NAME: ${{ matrix.service }}
+          IMAGE_URI: ${{ steps.find_image.outputs.image_uri }}
+          IMAGE_TAG: ${{ steps.find_image.outputs.image_tag }}
+          TASK_DEF_ARN: ${{ steps.deploy_ecs.outputs.task_def_arn }}
+          ECS_SERVICE: ${{ steps.deploy_ecs.outputs.ecs_service }}
+          CLUSTER_NAME: ${{ steps.deploy_ecs.outputs.cluster_name }}
+        run: |
+          echo "### ${SERVICE_NAME} Deployed to ECS" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Cluster: \`${CLUSTER_NAME}\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Service: \`${ECS_SERVICE}\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Image Tag: \`${IMAGE_TAG}\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Image URI: \`${IMAGE_URI}\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Task Definition: \`${TASK_DEF_ARN}\`" >> "$GITHUB_STEP_SUMMARY"
