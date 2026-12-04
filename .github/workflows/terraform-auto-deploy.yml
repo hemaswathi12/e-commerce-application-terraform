@@ -3,23 +3,24 @@ name: Terraform Infrastructure Deployment
 on:
   workflow_dispatch:
     inputs:
-      deploy_infrastructure:
-        description: "Do you want to apply infrastructure changes?"
+      terraform_action:
+        description: "Choose the Terraform operation"
         required: true
         type: choice
         options:
-          - "no"
-          - "yes"
-        default: "no"
+          - plan
+          - apply
+          - destroy
+        default: plan
 
       environment:
         description: "Target Terraform environment"
         required: true
         type: choice
         options:
-          - "dev"
-          - "prod"
-        default: "dev"
+          - dev
+          - prod
+        default: dev
 
 permissions:
   contents: read
@@ -88,20 +89,35 @@ jobs:
       - name: Terraform Validate
         run: terraform validate
 
+      # PLAN operation
       - name: Terraform Plan
+        if: ${{ inputs.terraform_action == 'plan' }}
+        run: terraform plan -input=false -lock-timeout=5m
+
+      # APPLY operation
+      - name: Terraform Apply Plan
+        if: ${{ inputs.terraform_action == 'apply' }}
         run: terraform plan -input=false -lock-timeout=5m -out=tfplan
 
-      - name: Apply Infrastructure - YES
-        if: ${{ inputs.deploy_infrastructure == 'yes' }}
+      - name: Apply Infrastructure
+        if: ${{ inputs.terraform_action == 'apply' }}
         run: terraform apply -input=false -lock-timeout=5m -auto-approve tfplan
 
-      - name: Skip Infrastructure Apply - NO
-        if: ${{ inputs.deploy_infrastructure == 'no' }}
-        run: |
-          echo "Terraform plan completed successfully."
-          echo "Apply was skipped."
-          echo "No infrastructure changes were applied by this workflow."
+      # DESTROY operation: generate a plan, but do not delete resources yet.
+      - name: Create Terraform Destroy Plan
+        if: ${{ inputs.terraform_action == 'destroy' }}
+        run: terraform plan -destroy -input=false -lock-timeout=5m -out=destroy.tfplan
 
-      - name: Cleanup Terraform Plan
+      # Upload the exact destroy plan so it can be reviewed before approval.
+      - name: Upload Destroy Plan for Review
+        if: ${{ inputs.terraform_action == 'destroy' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: terraform-destroy-plan-${{ inputs.environment }}
+          path: environments/${{ inputs.environment }}/destroy.tfplan
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Cleanup Terraform Plans
         if: always()
-        run: rm -f tfplan
+        run: rm -f tfplan destroy.tfplan
