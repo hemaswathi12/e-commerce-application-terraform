@@ -1,4 +1,3 @@
-
 terraform {
   required_version = ">= 1.5.0"
 
@@ -17,18 +16,15 @@ terraform {
     }
   }
 
-
   backend "s3" {
-    bucket         = "hemaswathi-ecommerce-tfstate"
-    key            = "environments/dev/terraform.tfstate"
-    region         = "us-west-1"
-    dynamodb_table = "hemaswathi-ecommerce-tflocks"
-    encrypt        = true
+    bucket       = "hemaswathi-ecommerce-tfstate"
+    key          = "ecommerce/dev/terraform.tfstate"
+    region       = "us-west-1"
+    encrypt      = true
+    use_lockfile = true
   }
-  
 }
 
-# Default provider: retains the common tags for existing infrastructure
 provider "aws" {
   region = var.aws_region
 

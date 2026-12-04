@@ -1,4 +1,3 @@
-
 name: Terraform Infrastructure Deployment
 
 on:
@@ -26,8 +25,15 @@ permissions:
   contents: read
   id-token: write
 
+# Prevent concurrent Terraform operations on the same environment.
+concurrency:
+  group: terraform-${{ inputs.environment }}
+  cancel-in-progress: false
+
 env:
   AWS_REGION: us-west-1
+  TF_IN_AUTOMATION: "true"
+  TF_INPUT: "false"
   TF_VAR_github_access_token: ${{ secrets.GH_PAT || secrets.AMPLIFY_GITHUB_TOKEN }}
 
 jobs:
@@ -44,17 +50,22 @@ jobs:
       - name: Checkout Repository
         uses: actions/checkout@v4
 
-      - name: Validate AWS Role Configuration
+      - name: Validate Required Secrets
         env:
           AWS_ROLE_ARN: ${{ secrets.AWS_ROLE_ARN }}
+          AMPLIFY_TOKEN: ${{ secrets.GH_PAT || secrets.AMPLIFY_GITHUB_TOKEN }}
         run: |
-          if [ -z "$AWS_ROLE_ARN" ]; then
-            echo "::error::AWS_ROLE_ARN secret is missing or empty."
-            echo "Configure AWS_ROLE_ARN in GitHub repository Actions secrets."
+          if [[ -z "$AWS_ROLE_ARN" ]]; then
+            echo "::error::AWS_ROLE_ARN secret is missing."
             exit 1
           fi
 
-          echo "AWS role ARN is configured."
+          if [[ -z "$AMPLIFY_TOKEN" ]]; then
+            echo "::error::GitHub PAT is missing. Configure GH_PAT or AMPLIFY_GITHUB_TOKEN."
+            exit 1
+          fi
+
+          echo "Required secrets are configured."
 
       - name: Configure AWS Credentials using OIDC
         uses: aws-actions/configure-aws-credentials@v4
@@ -78,17 +89,18 @@ jobs:
         run: terraform validate
 
       - name: Terraform Plan
-        run: terraform plan -input=false -out=tfplan
+        run: terraform plan -input=false -lock-timeout=5m -out=tfplan
 
       - name: Apply Infrastructure - YES
         if: ${{ inputs.deploy_infrastructure == 'yes' }}
-        run: terraform apply -input=false -auto-approve tfplan
+        run: terraform apply -input=false -lock-timeout=5m -auto-approve tfplan
 
       - name: Skip Infrastructure Apply - NO
         if: ${{ inputs.deploy_infrastructure == 'no' }}
         run: |
-          echo "Terraform plan completed."
-          echo "Apply was skipped; no infrastructure changes were applied."
+          echo "Terraform plan completed successfully."
+          echo "Apply was skipped."
+          echo "No infrastructure changes were applied by this workflow."
 
       - name: Cleanup Terraform Plan
         if: always()
