@@ -1,3 +1,4 @@
+
 # ---------------------------------------------------------------------------------------------------------------------
 # RANDOM SECURE DATABASE PASSWORD GENERATOR
 # ---------------------------------------------------------------------------------------------------------------------
@@ -13,7 +14,7 @@ resource "random_password" "db_password" {
 resource "aws_secretsmanager_secret" "db_credentials" {
   name                    = "${var.project_name}/${var.environment}/database/credentials"
   description             = "Database master credentials for Aurora MySQL"
-  recovery_window_in_days = 0 # Can be set to 7 or 30 for production protection
+  recovery_window_in_days = 0
 
   tags = merge(var.tags, {
     Name = "${var.project_name}-${var.environment}-db-credentials"
@@ -32,9 +33,12 @@ resource "aws_secretsmanager_secret_version" "db_credentials" {
 
 # ---------------------------------------------------------------------------------------------------------------------
 # SECRETS MANAGER SECRET FOR APPLICATION CONFIGURATION (JWT, APIs, etc.)
+# DEV uses a new name because the original secret is scheduled for deletion.
+# PROD retains its existing name.
 # ---------------------------------------------------------------------------------------------------------------------
 resource "aws_secretsmanager_secret" "app_secrets" {
-  name        = "${var.project_name}/${var.environment}/app/secrets"
+  name = var.environment == "dev" ? "${var.project_name}/${var.environment}/app/secrets-v2" : "${var.project_name}/${var.environment}/app/secrets"
+
   description = "Application secrets (JWT Secret, third-party API keys)"
 
   tags = merge(var.tags, {
